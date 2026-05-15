@@ -1,0 +1,313 @@
+service: project2
+
+# frameworkVersion: "4"
+
+custom:
+    defaultUploadBucketName: ${self:service}-${self:provider.stage}-uploads-unique-102938
+    uploadBucketName: ${self:custom.defaultUploadBucketName}
+    serverless-offline:
+        httpPort: 3000
+        noPrependStageInUrl: false
+
+provider:
+    name: aws
+    runtime: nodejs20.x
+    stage: ${opt:stage, 'dev'}
+    profile: default
+    region: ${opt:region, 'ap-south-1'}
+    memorySize: 512
+    endpointType: regional
+    apiGateway:
+        binaryMediaTypes:
+            - "multipart/form-data"
+            - "image/*"
+    timeout: 29
+    tracing:
+        lambda: true
+        apiGateway: true
+
+    environment:
+        DATABASE_URL: ${env:DATABASE_URL, 'postgresql://postgres:postgres@postgres:5432/project2'}
+        JWT_SECRET: ${env:JWT_SECRET, 'super-secret-jwt-key-change-this'}
+        RESEND_API_KEY: ${env:RESEND_API_KEY, ''}
+        RESEND_FROM_EMAIL: ${env:RESEND_FROM_EMAIL, 'onboarding@resend.dev'}
+        AWS_S3_BUCKET: ${self:custom.uploadBucketName}
+        # AWS_ENDPOINT_URL: ${env:AWS_ENDPOINT_URL, ''}
+        NODE_ENV: ${self:provider.stage}
+
+    iam:
+        role:
+            statements:
+                # S3 - Read/write uploads
+                - Effect: Allow
+                  Action:
+                      - s3:CreateBucket
+                      - s3:GetObject
+                      - s3:PutObject
+                      - s3:DeleteObject
+                      - s3:ListBucket
+                  Resource:
+                      - "arn:aws:s3:::${self:custom.uploadBucketName}"
+                      - "arn:aws:s3:::${self:custom.uploadBucketName}/*"
+                # Lambda-to-Lambda invocation permissions
+                - Effect: Allow
+                  Action:
+                      - lambda:InvokeFunction
+                  Resource: "arn:aws:lambda:${self:provider.region}:*:function:${self:service}-${self:provider.stage}-*"
+                # CloudWatch Logs for all Lambdas
+                - Effect: Allow
+                  Action:
+                      - logs:CreateLogGroup
+                      - logs:CreateLogStream
+                      - logs:PutLogEvents
+                  Resource: "arn:aws:logs:${self:provider.region}:*:*"
+                # SSM for parameter store
+                - Effect: Allow
+                  Action:
+                      - ssm:GetParameter
+                      - ssm:GetParameters
+                  Resource: "arn:aws:ssm:${self:provider.region}:*:parameter/${self:service}/*"
+
+# ✅ Built-in esbuild (Serverless v4 way)
+build:
+    esbuild:
+        bundle: true
+        minify: false
+        sourcemap: false
+        target: node20
+        format: esm
+        banner:
+            js: "import { createRequire } from 'module'; import { fileURLToPath } from 'url'; import { dirname } from 'path'; const require = createRequire(import.meta.url); const __filename = fileURLToPath(import.meta.url); const __dirname = dirname(import.meta.url);"
+        external:
+            - "pg"
+            - "pg-native"
+            - "snappy"
+            - "@napi-rs/snappy"
+
+package:
+    individually: true
+    patterns:
+        - "!**/*.md"
+        - "!docs/**"
+        - "!localstack/**"
+        - "!localstack_s3_data/**"
+        - "!undefined/**"
+        - "!node_modules/typescript/**"
+        - "!node_modules/@types/**"
+        - "!node_modules/prisma/**"
+        - "!node_modules/@prisma/**"
+        - "!node_modules/@prisma/studio-core/**"
+        - "!node_modules/@prisma/dev/**"
+        - "!node_modules/@electric-sql/**"
+        - "!node_modules/react/**"
+        - "!node_modules/react-dom/**"
+        - "!node_modules/chart.js/**"
+
+resources:
+    Resources:
+        UploadsBucket:
+            Type: AWS::S3::Bucket
+            Properties:
+                BucketName: ${self:custom.uploadBucketName}
+                PublicAccessBlockConfiguration:
+                    BlockPublicAcls: false
+                    BlockPublicPolicy: false
+                    IgnorePublicAcls: false
+                    RestrictPublicBuckets: false
+
+        UploadsBucketPolicy:
+            Type: AWS::S3::BucketPolicy
+            Properties:
+                Bucket: !Ref UploadsBucket
+                PolicyDocument:
+                    Version: "2012-10-17"
+                    Statement:
+                        - Effect: Allow
+                          Principal: "*"
+                          Action: s3:GetObject
+                          # This specifically makes ONLY the user-profiles folder public
+                          Resource: "arn:aws:s3:::${self:custom.uploadBucketName}/user-profiles/*"
+
+functions:
+    # ─────────────────────────────────────────────────────────────────────
+    # USER SERVICE LAMBDA - Independent Lambda handling user routes
+    # ─────────────────────────────────────────────────────────────────────
+    user-lambda:
+        handler: src/handlers/userLambda.handler
+        memorySize: 256
+        timeout: 15
+        description: User authentication and profile management
+        events:
+            - http:
+                  path: /user
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /user/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PRODUCT SERVICE LAMBDA - Independent Lambda handling product routes
+    # ─────────────────────────────────────────────────────────────────────
+    product-lambda:
+        handler: src/handlers/productLambda.handler
+        memorySize: 256
+        timeout: 15
+        description: Product catalog management
+        events:
+            - http:
+                  path: /products
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /products/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # CATEGORIES SERVICE LAMBDA - Independent Lambda handling categories
+    # ─────────────────────────────────────────────────────────────────────
+    categories-lambda:
+        handler: src/handlers/categoriesLambda.handler
+        memorySize: 256
+        timeout: 15
+        description: Product categories management
+        events:
+            - http:
+                  path: /categories
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /categories/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # REVIEWS SERVICE LAMBDA - Independent Lambda handling product reviews
+    # ─────────────────────────────────────────────────────────────────────
+    reviews-lambda:
+        handler: src/handlers/reviewsLambda.handler
+        memorySize: 256
+        timeout: 15
+        description: Product reviews management
+        events:
+            - http:
+                  path: /reviews
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /reviews/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # CART SERVICE LAMBDA - Independent Lambda handling cart routes
+    # ─────────────────────────────────────────────────────────────────────
+    cart-lambda:
+        handler: src/handlers/cartLambda.handler
+        memorySize: 256
+        timeout: 15
+        description: Shopping cart management
+        events:
+            - http:
+                  path: /cart
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /cart/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # ORDER SERVICE LAMBDA - Independent Lambda handling order routes
+    # ─────────────────────────────────────────────────────────────────────
+    order-lambda:
+        handler: src/handlers/orderLambda.handler
+        memorySize: 512
+        timeout: 25
+        description: Order processing and management
+        events:
+            - http:
+                  path: /orders
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /orders/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # INVENTORY SERVICE LAMBDA - Independent Lambda handling inventory
+    # ─────────────────────────────────────────────────────────────────────
+    inventory-lambda:
+        handler: src/handlers/inventoryLambda.handler
+        memorySize: 256
+        timeout: 25
+        description: Product inventory and stock management
+        events:
+            - http:
+                  path: /inventory
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /inventory/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PAYMENT SERVICE LAMBDA - Independent Lambda handling payment routes
+    # ─────────────────────────────────────────────────────────────────────
+    payment-lambda:
+        handler: src/handlers/paymentLambda.handler
+        memorySize: 256
+        timeout: 25
+        description: Payment gateway integration
+        events:
+            - http:
+                  path: /payment
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /payment/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # ADMIN SERVICE LAMBDA - Independent Lambda handling admin routes
+    # ─────────────────────────────────────────────────────────────────────
+    admin-lambda:
+        handler: src/handlers/adminLambda.handler
+        memorySize: 512
+        timeout: 25
+        description: Admin dashboard and analytics
+        events:
+            - http:
+                  path: /admin
+                  method: ANY
+                  cors: true
+            - http:
+                  path: /admin/{proxy+}
+                  method: ANY
+                  cors: true
+        environment:
+            NODE_ENV: ${self:provider.stage}
+
+plugins:
+    - serverless-offline
