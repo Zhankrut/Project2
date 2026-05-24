@@ -7,36 +7,39 @@
  *
  * Usage
  * ─────
- * # Smoke (1 VU, 30 s)
- * k6 run -e SCENARIO=smoke -e BASE_URL=https://xxx.execute-api.region.amazonaws.com/dev k6-test.js
+ * k6 run -e SCENARIO=smoke -e BASE_URL=https://your-api.execute-api.region.amazonaws.com/dev -e AUTH_TOKEN="Bearer eyJ..." k6-test.js
+ * k6 run -e SCENARIO=load -e BASE_URL=https://your-api.execute-api.region.amazonaws.com/dev -e AUTH_TOKEN="Bearer eyJ..." k6-test.js
+ * k6 run -e SCENARIO=stress -e BASE_URL=https://your-api.execute-api.region.amazonaws.com/dev -e AUTH_TOKEN="Bearer eyJ..." k6-test.js
+ * k6 run -e SCENARIO=spike -e BASE_URL=https://your-api.execute-api.region.amazonaws.com/dev -e AUTH_TOKEN="Bearer eyJ..." k6-test.js
  *
- * # Average load
- * k6 run -e SCENARIO=load -e BASE_URL=https://xxx.../dev -e AUTH_TOKEN="Bearer eyJ..." k6-test.js
- *
- * # Stress / spike — same env vars as composer k6-test.js
- * k6 run -e SCENARIO=stress ...
- * k6 run -e SCENARIO=spike ...
+ * Generate a fresh token before running:
+ * ────────────────────────────────────────
+ * TOKEN=$(curl -s -X POST https://your-api.example.com/auth/login \
+ *   -H "Content-Type: application/json" \
+ *   -d '{"email":"you@example.com","password":"yourpassword"}' \
+ *   | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
  *
  * Run only a specific group
  * k6 run -e ONLY=dag_reads ...
  * Groups: dag_reads | dag_writes | dag_admin | legacy | errors
- *
- * Auth (required for dashboard, cart, admin, most writes)
- * k6 run -e AUTH_TOKEN="Bearer <jwt>" ...
  */
 
 import http from "k6/http";
 import { check, group, sleep } from "k6";
 import { Rate, Trend, Counter } from "k6/metrics";
 import { randomIntBetween } from "https://jslib.k6.io/k6-utils/1.4.0/index.js";
+import { vu } from "k6/execution"; // Added for VU-scoped ID generation
 
 // ─── Configuration ────────────────────────────────────────────────────────────
 
 const BASE_URL = (__ENV.BASE_URL || "https://zgao6cos20.execute-api.ap-south-1.amazonaws.com/dev").replace(/\/$/, "");
-const AUTH = __ENV.AUTH_TOKEN || "";
 const ONLY = __ENV.ONLY || "all";
 /** Map internal /product/* paths to API Gateway /products/* (serverless.yml) */
 const GATEWAY_PRODUCTS = (__ENV.GATEWAY_PRODUCTS || "true").toLowerCase() !== "false";
+
+// AUTH_TOKEN must be passed via CLI — no hardcoded fallback so expired tokens
+// are caught immediately rather than silently causing 401s mid-test.
+const AUTH = __ENV.AUTH_TOKEN;
 
 // ─── Custom metrics (aligned with composer k6-test.js for comparison) ─────────
 
@@ -110,8 +113,10 @@ export const options = {
 
 const PRODUCT_IDS = [1, 2, 3, 4, 5, 10, 15, 20];
 const CATEGORY_IDS = [1, 2, 3, 4, 5];
-const ORDER_IDS = [1, 2, 3, 4, 5];
-const CART_ITEM_IDS = [1, 2, 3];
+
+// ORDER_IDS and CART_ITEM_IDS are intentionally not defined as shared constants
+// anymore — each VU derives its own ID to avoid ownership conflicts (403s).
+// Handled dynamically within the flows using vu.idInTest.
 
 function randomItem(arr) {
   return arr[randomIntBetween(0, arr.length - 1)];
@@ -246,11 +251,13 @@ function flowBrowsePage() {
 }
 
 function flowOrderDetail() {
-  const orderId = randomItem(ORDER_IDS);
+  const vuId = vu.idInTest;
+  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
+
   parallelGets(
     [
-      { path: `/orders/${orderId}`, name: "order" },
-      { path: `/payment/order/${orderId}`, name: "payment" },
+      { path: `/orders/${vuOrderId}`, name: "order" },
+      { path: `/payment/order/${vuOrderId}`, name: "payment" },
     ],
     "orderDetail"
   );
@@ -271,7 +278,10 @@ function flowAddToCart() {
 
 function flowUpdateCart() {
   const start = Date.now();
-  const updateRes = request("PUT", `/cart/update/${randomItem(CART_ITEM_IDS)}`, {
+  const vuId = vu.idInTest;
+  const vuCartItemId = ((vuId - 1) % 3) + 1; // 1 - 3 VU-scoped
+
+  const updateRes = request("PUT", `/cart/update/${vuCartItemId}`, {
     quantity: randomIntBetween(1, 5),
   });
   const { ok: uOk } = checkApi(updateRes, "updateCart:update");
@@ -283,7 +293,10 @@ function flowUpdateCart() {
 
 function flowRemoveFromCart() {
   const start = Date.now();
-  const removeRes = request("DELETE", `/cart/remove/${randomItem(CART_ITEM_IDS)}`);
+  const vuId = vu.idInTest;
+  const vuCartItemId = ((vuId - 1) % 3) + 1; // 1 - 3 VU-scoped
+
+  const removeRes = request("DELETE", `/cart/remove/${vuCartItemId}`);
   const { ok: rOk } = checkApi(removeRes, "removeFromCart:remove");
   const getRes = request("GET", "/cart");
   const { ok: gOk } = checkApi(getRes, "removeFromCart:get");
@@ -293,9 +306,11 @@ function flowRemoveFromCart() {
 
 function flowCancelOrder() {
   const start = Date.now();
-  const orderId = randomItem(ORDER_IDS);
+  const vuId = vu.idInTest;
+  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
   const productId = randomItem(PRODUCT_IDS);
-  const cancelRes = request("PUT", `/orders/${orderId}/cancel`);
+
+  const cancelRes = request("PUT", `/orders/${vuOrderId}/cancel`);
   const { ok: cOk } = checkApi(cancelRes, "cancelOrder:cancel");
   const invRes = request("GET", `/inventory/${productId}`);
   const { ok: iOk } = checkApi(invRes, "cancelOrder:inventory");
@@ -305,10 +320,12 @@ function flowCancelOrder() {
 
 function flowCreateProduct() {
   const start = Date.now();
+  const vuId = vu.idInTest;
+
   const formRes = http.post(
     url("/product"),
     {
-      name: `LoadTest Product ${Date.now()}`,
+      name: `Test Product ${Date.now()}_vu${vuId}`, // unique name per VU
       description: "Load-test product",
       price: String(randomIntBetween(100, 5000)),
       stock_quantity: String(randomIntBetween(10, 200)),
@@ -335,9 +352,11 @@ function flowCreateProduct() {
 
 function flowCodPayment() {
   const start = Date.now();
-  const orderId = randomItem(ORDER_IDS);
+  const vuId = vu.idInTest;
+  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
+
   const initRes = request("POST", "/payment/initiate", {
-    order_id: orderId,
+    order_id: vuOrderId,
     payment_method: "cod",
   });
   const { ok: initOk, body: initBody } = checkApi(initRes, "codPayment:initiate");
@@ -467,6 +486,41 @@ export function project2Test() {
 // ─── Lifecycle ──────────────────────────────────────────────────────────────────
 
 export function setup() {
+  // Fail fast if no token provided
+  if (!AUTH) {
+    throw new Error(
+      "AUTH_TOKEN is required.\n" +
+      "Generate a fresh token and pass it via:\n" +
+      "  k6 run -e AUTH_TOKEN=\"Bearer eyJ...\" k6-test.js\n"
+    );
+  }
+
+  // Warn if token is close to expiry or already expired
+  try {
+    const payload = JSON.parse(atob(AUTH.replace("Bearer ", "").split(".")[1]));
+    const expiresAt = new Date(payload.exp * 1000);
+    const nowMs = Date.now();
+    const minsLeft = Math.floor((payload.exp * 1000 - nowMs) / 60000);
+
+    if (payload.exp * 1000 < nowMs) {
+      throw new Error(
+        `AUTH_TOKEN expired at ${expiresAt.toISOString()}. Generate a new one before running.`
+      );
+    }
+
+    if (minsLeft < 30) {
+      console.warn(`⚠ Token expires in ${minsLeft} min (${expiresAt.toISOString()}). Consider refreshing before a long run.`);
+    } else {
+      console.log(`✓ Token valid for ${minsLeft} min (expires ${expiresAt.toISOString()})`);
+    }
+
+    console.log(`  Role: ${payload.role || "unknown"}`);
+  } catch (e) {
+    if (e.message.includes("expired") || e.message.includes("Generate")) throw e;
+    console.warn("Could not decode token expiry — make sure it is a valid JWT.");
+  }
+
+  // Health check
   const healthUrl = url("/user/health");
   const attempts = Number(__ENV.HEALTH_RETRIES || 3);
   const pauseSec = Number(__ENV.HEALTH_RETRY_PAUSE || 5);
@@ -484,10 +538,6 @@ export function setup() {
         ? `No TCP/HTTP response. Try: curl ${healthUrl}`
         : `HTTP ${res.status}: ${res.body}`;
     throw new Error(`Health check failed after ${attempts} attempt(s). ${hint}`);
-  }
-
-  if (!AUTH && (ONLY === "all" || ONLY !== "dag_reads")) {
-    console.warn("WARN: AUTH_TOKEN not set — authenticated flows will fail.");
   }
 
   console.log(`✓ Health check passed. Target: ${BASE_URL}`);
