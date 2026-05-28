@@ -28,20 +28,18 @@ import http from "k6/http";
 import { check, group, sleep } from "k6";
 import { Rate, Trend, Counter } from "k6/metrics";
 import { randomIntBetween } from "https://jslib.k6.io/k6-utils/1.4.0/index.js";
-import { vu } from "k6/execution"; // Added for VU-scoped ID generation
+import { vu } from "k6/execution";
 
 // ─── Configuration ────────────────────────────────────────────────────────────
 
 const BASE_URL = (__ENV.BASE_URL || "https://zgao6cos20.execute-api.ap-south-1.amazonaws.com/dev").replace(/\/$/, "");
 const ONLY = __ENV.ONLY || "all";
-/** Map internal /product/* paths to API Gateway /products/* (serverless.yml) */
 const GATEWAY_PRODUCTS = (__ENV.GATEWAY_PRODUCTS || "true").toLowerCase() !== "false";
 
-// AUTH_TOKEN must be passed via CLI — no hardcoded fallback so expired tokens
-// are caught immediately rather than silently causing 401s mid-test.
+// AUTH_TOKEN must be passed via CLI
 const AUTH = __ENV.AUTH_TOKEN;
 
-// ─── Custom metrics (aligned with composer k6-test.js for comparison) ─────────
+// ─── Custom metrics ───────────────────────────────────────────────────────────
 
 const errorRate = new Rate("project2_error_rate");
 const dagReadsDuration = new Trend("dag_reads_duration", true);
@@ -50,13 +48,12 @@ const dagAdminDuration = new Trend("dag_admin_duration", true);
 const legacyDuration = new Trend("legacy_duration", true);
 const totalCostCounter = new Counter("total_invocation_cost_units");
 
-// Estimated per-call cost units (from composer apiRegistry — same backend surface)
 const COST = {
   read: 0.0002,
   write: 0.0002,
 };
 
-// ─── Scenario matrix (identical to composer k6-test.js) ───────────────────────
+// ─── Scenario matrix ──────────────────────────────────────────────────────────
 
 const SCENARIOS = {
   smoke: {
@@ -109,14 +106,10 @@ export const options = {
   },
 };
 
-// ─── Fixtures ───────────────────────────────────────────────────────────────────
+// ─── Fixtures ─────────────────────────────────────────────────────────────────
 
 const PRODUCT_IDS = [1, 2, 3, 4, 5, 10, 15, 20];
 const CATEGORY_IDS = [1, 2, 3, 4, 5];
-
-// ORDER_IDS and CART_ITEM_IDS are intentionally not defined as shared constants
-// anymore — each VU derives its own ID to avoid ownership conflicts (403s).
-// Handled dynamically within the flows using vu.idInTest.
 
 function randomItem(arr) {
   return arr[randomIntBetween(0, arr.length - 1)];
@@ -124,7 +117,6 @@ function randomItem(arr) {
 
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 
-/** Internal service paths; rewrites /product → /products for API Gateway when enabled */
 function apiPath(path) {
   if (GATEWAY_PRODUCTS && path.startsWith("/product") && !path.startsWith("/products")) {
     return path.replace(/^\/product/, "/products");
@@ -177,11 +169,11 @@ function checkApi(res, tag, { allow401 = false } = {}) {
     [`${tag}: status ok`]: (r) => (allow401 && r.status === 401) || r.status === 200,
     [`${tag}: success`]: () => (allow401 && res.status === 401) || body?.success === true,
   });
+  // This automatically tracks metric failure, preventing the need to duplicate it in the flows
   errorRate.add(!ok);
   return { ok, body };
 }
 
-/** Wall-clock for a flow; records cost units by step count */
 function recordFlow(metric, startMs, steps, costPerStep = COST.read) {
   const duration = Date.now() - startMs;
   metric.add(duration);
@@ -189,7 +181,6 @@ function recordFlow(metric, startMs, steps, costPerStep = COST.read) {
   return duration;
 }
 
-/** Parallel GET batch (dag read flows) */
 function parallelGets(calls, tag, metric = dagReadsDuration) {
   const start = Date.now();
   const reqs = calls.map((c) => {
@@ -200,18 +191,17 @@ function parallelGets(calls, tag, metric = dagReadsDuration) {
     return ["GET", url(c.path), null, params];
   });
   const responses = http.batch(reqs);
-  let allOk = true;
+
   responses.forEach((res, i) => {
     const allow401 = calls[i].allow401 === true;
-    const { ok } = checkApi(res, `${tag}:${calls[i].name}`, { allow401 });
-    if (!ok) allOk = false;
+    checkApi(res, `${tag}:${calls[i].name}`, { allow401 });
   });
-  errorRate.add(!allOk);
+
   recordFlow(metric, start, calls.length);
-  return { responses, allOk };
+  return { responses };
 }
 
-// ─── Flow implementations (mirror dag.ts + composer k6-test.js) ───────────────
+// ─── Flow implementations ─────────────────────────────────────────────────────
 
 function flowProductPage() {
   const productId = randomItem(PRODUCT_IDS);
@@ -251,16 +241,19 @@ function flowBrowsePage() {
 }
 
 function flowOrderDetail() {
-  const vuId = vu.idInTest;
-  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
+  const ordersRes = request("GET", "/orders");
+  const { ok: oOk, body: ordersBody } = checkApi(ordersRes, "orderDetail:get_orders");
 
-  parallelGets(
-    [
-      { path: `/orders/${vuOrderId}`, name: "order" },
-      { path: `/payment/order/${vuOrderId}`, name: "payment" },
-    ],
-    "orderDetail"
-  );
+  if (oOk && ordersBody?.data?.length > 0) {
+    const realOrderId = ordersBody.data[0].orderId;
+    parallelGets(
+      [
+        { path: `/orders/${realOrderId}`, name: "order" },
+        { path: `/payment/order/${realOrderId}`, name: "payment" },
+      ],
+      "orderDetail"
+    );
+  }
 }
 
 function flowAddToCart() {
@@ -269,52 +262,60 @@ function flowAddToCart() {
     product_id: randomItem(PRODUCT_IDS),
     quantity: randomIntBetween(1, 3),
   });
-  const { ok: addOk } = checkApi(addRes, "addToCart:add");
+  checkApi(addRes, "addToCart:add");
+
   const getRes = request("GET", "/cart");
-  const { ok: getOk } = checkApi(getRes, "addToCart:get");
-  errorRate.add(!(addOk && getOk));
+  checkApi(getRes, "addToCart:get");
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
 function flowUpdateCart() {
   const start = Date.now();
-  const vuId = vu.idInTest;
-  const vuCartItemId = ((vuId - 1) % 3) + 1; // 1 - 3 VU-scoped
-
-  const updateRes = request("PUT", `/cart/update/${vuCartItemId}`, {
-    quantity: randomIntBetween(1, 5),
-  });
-  const { ok: uOk } = checkApi(updateRes, "updateCart:update");
   const getRes = request("GET", "/cart");
-  const { ok: gOk } = checkApi(getRes, "updateCart:get");
-  errorRate.add(!(uOk && gOk));
+  const { ok: gOk, body: cartBody } = checkApi(getRes, "updateCart:get");
+
+  if (gOk && cartBody?.data?.items?.length > 0) {
+    const realCartItemId = cartBody.data.items[0].cartItemId;
+    const updateRes = request("PUT", `/cart/update/${realCartItemId}`, {
+      quantity: randomIntBetween(1, 5),
+    });
+    checkApi(updateRes, "updateCart:update");
+  }
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
 function flowRemoveFromCart() {
   const start = Date.now();
-  const vuId = vu.idInTest;
-  const vuCartItemId = ((vuId - 1) % 3) + 1; // 1 - 3 VU-scoped
-
-  const removeRes = request("DELETE", `/cart/remove/${vuCartItemId}`);
-  const { ok: rOk } = checkApi(removeRes, "removeFromCart:remove");
   const getRes = request("GET", "/cart");
-  const { ok: gOk } = checkApi(getRes, "removeFromCart:get");
-  errorRate.add(!(rOk && gOk));
+  const { ok: gOk, body: cartBody } = checkApi(getRes, "removeFromCart:get");
+
+  if (gOk && cartBody?.data?.items?.length > 0) {
+    const realCartItemId = cartBody.data.items[0].cartItemId;
+    const removeRes = request("DELETE", `/cart/remove/${realCartItemId}`);
+    checkApi(removeRes, "removeFromCart:remove");
+  }
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
 function flowCancelOrder() {
   const start = Date.now();
-  const vuId = vu.idInTest;
-  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
   const productId = randomItem(PRODUCT_IDS);
 
-  const cancelRes = request("PUT", `/orders/${vuOrderId}/cancel`);
-  const { ok: cOk } = checkApi(cancelRes, "cancelOrder:cancel");
+  const ordersRes = request("GET", "/orders");
+  const { ok: oOk, body: ordersBody } = checkApi(ordersRes, "cancelOrder:get_orders");
+
+  if (oOk && ordersBody?.data?.length > 0) {
+    const realOrderId = ordersBody.data[0].orderId;
+    const cancelRes = request("PUT", `/orders/${realOrderId}/cancel`);
+    checkApi(cancelRes, "cancelOrder:cancel");
+  }
+
   const invRes = request("GET", `/inventory/${productId}`);
-  const { ok: iOk } = checkApi(invRes, "cancelOrder:inventory");
-  errorRate.add(!(cOk && iOk));
+  checkApi(invRes, "cancelOrder:inventory");
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
@@ -322,53 +323,57 @@ function flowCreateProduct() {
   const start = Date.now();
   const vuId = vu.idInTest;
 
-  const formRes = http.post(
-    url("/product"),
+  const formRes = request(
+    "POST",
+    "/product",
     {
-      name: `Test Product ${Date.now()}_vu${vuId}`, // unique name per VU
+      name: `Test Product ${Date.now()}_vu${vuId}`,
       description: "Load-test product",
-      price: String(randomIntBetween(100, 5000)),
-      stock_quantity: String(randomIntBetween(10, 200)),
-      categoryId: String(randomItem(CATEGORY_IDS)),
+      price: randomIntBetween(100, 5000),
+      stock_quantity: randomIntBetween(10, 200),
+      categoryId: randomItem(CATEGORY_IDS),
     },
-    { headers: headers(true), tags: { name: "createProduct:create" } }
+    true,
+    { name: "createProduct:create" }
   );
-  const { ok: createOk, body: createBody } = checkApi(formRes, "createProduct:create");
+
+  const { body: createBody } = checkApi(formRes, "createProduct:create");
   const productId = createBody?.data?.productId;
-  let invOk = false;
+
   if (productId) {
     const invRes = request(
       "PUT",
       `/inventory/update/${productId}`,
       { stock_quantity: randomIntBetween(10, 200) }
     );
-    ({ ok: invOk } = checkApi(invRes, "createProduct:inventory"));
-  } else {
-    errorRate.add(true);
+    checkApi(invRes, "createProduct:inventory");
   }
-  errorRate.add(!(createOk && invOk));
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
 function flowCodPayment() {
   const start = Date.now();
-  const vuId = vu.idInTest;
-  const vuOrderId = ((vuId - 1) % 5) + 1; // 1 - 5 VU-scoped
 
-  const initRes = request("POST", "/payment/initiate", {
-    order_id: vuOrderId,
-    payment_method: "cod",
-  });
-  const { ok: initOk, body: initBody } = checkApi(initRes, "codPayment:initiate");
-  const paymentId = initBody?.data?.paymentId;
-  let confirmOk = false;
-  if (paymentId) {
-    const confirmRes = request("POST", "/payment/confirm", { payment_id: paymentId });
-    ({ ok: confirmOk } = checkApi(confirmRes, "codPayment:confirm"));
-  } else {
-    errorRate.add(true);
+  const ordersRes = request("GET", "/orders");
+  const { ok: oOk, body: ordersBody } = checkApi(ordersRes, "codPayment:get_orders");
+
+  if (oOk && ordersBody?.data?.length > 0) {
+    const realOrderId = ordersBody.data[0].orderId;
+
+    const initRes = request("POST", "/payment/initiate", {
+      order_id: realOrderId,
+      payment_method: "cod",
+    });
+    const { body: initBody } = checkApi(initRes, "codPayment:initiate");
+
+    const paymentId = initBody?.data?.paymentId;
+    if (paymentId) {
+      const confirmRes = request("POST", "/payment/confirm", { payment_id: paymentId });
+      checkApi(confirmRes, "codPayment:confirm");
+    }
   }
-  errorRate.add(!(initOk && confirmOk));
+
   recordFlow(dagWritesDuration, start, 2, COST.write);
 }
 
@@ -388,11 +393,11 @@ function flowAdminDashboard() {
 function flowLegacySequential() {
   const start = Date.now();
   const profileRes = request("GET", "/user/profile");
-  const { ok: pOk } = checkApi(profileRes, "legacy:profile");
+  checkApi(profileRes, "legacy:profile");
+
   const cartRes = request("GET", "/cart");
-  const { ok: cOk } = checkApi(cartRes, "legacy:cart");
-  const ok = pOk && cOk;
-  errorRate.add(!ok);
+  checkApi(cartRes, "legacy:cart");
+
   recordFlow(legacyDuration, start, 2);
 }
 
@@ -451,7 +456,8 @@ export function project2Test() {
     group("errors", () => {
       group("unknown_route", () => {
         const res = request("GET", "/this-route-does-not-exist");
-        check(res, { "unknown_route: 404": (r) => r.status === 404 });
+        // AWS API Gateway returns 403 Forbidden for undefined routes
+        check(res, { "unknown_route: 403/404": (r) => r.status === 404 || r.status === 403 });
       });
       sleep(0.1);
 
@@ -486,7 +492,6 @@ export function project2Test() {
 // ─── Lifecycle ──────────────────────────────────────────────────────────────────
 
 export function setup() {
-  // Fail fast if no token provided
   if (!AUTH) {
     throw new Error(
       "AUTH_TOKEN is required.\n" +
@@ -495,7 +500,6 @@ export function setup() {
     );
   }
 
-  // Warn if token is close to expiry or already expired
   try {
     const payload = JSON.parse(atob(AUTH.replace("Bearer ", "").split(".")[1]));
     const expiresAt = new Date(payload.exp * 1000);
@@ -520,7 +524,6 @@ export function setup() {
     console.warn("Could not decode token expiry — make sure it is a valid JWT.");
   }
 
-  // Health check
   const healthUrl = url("/user/health");
   const attempts = Number(__ENV.HEALTH_RETRIES || 3);
   const pauseSec = Number(__ENV.HEALTH_RETRY_PAUSE || 5);

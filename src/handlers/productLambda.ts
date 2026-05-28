@@ -23,8 +23,8 @@ app.get('/product/health', (req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'product-lambda' });
 });
 
-// Mount routes
-app.use('/product', productRoutes);
+// Mount routes (API Gateway uses /products; composer invokes with /product)
+app.use('/products', productRoutes);
 
 // Error handler
 app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
